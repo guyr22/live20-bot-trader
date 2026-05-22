@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+trading_bot_strategy_session.txt
+.claude/settings.local.json
