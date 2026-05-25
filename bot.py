@@ -26,18 +26,27 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
+from alpaca.trading.enums import (
+    OrderClass,
+    OrderSide,
+    OrderStatus,
+    QueryOrderStatus,
+    TimeInForce,
+)
 from alpaca.trading.requests import (
+    GetOrdersRequest,
     MarketOrderRequest,
     ReplaceOrderRequest,
-    StopOrderRequest,
+    StopLossRequest,
 )
 
 load_dotenv()
@@ -178,20 +187,83 @@ async def wait_for_fill(order_id: str) -> tuple[bool, float | None]:
     return False, None
 
 
-async def submit_stop_sell(symbol: str, qty: int, stop_price: float) -> str | None:
-    req = StopOrderRequest(
+def _entry_oto_request(symbol: str, qty: int, stop_price: float) -> MarketOrderRequest:
+    """Market BUY with a stop-loss leg attached (OTO).
+
+    Alpaca places the stop the instant the entry fills, so the position is never
+    left unprotected. GTC keeps the stop alive across the multi-day hold. Alpaca
+    rejects the whole order at submission unless the stop is at least $0.01 below
+    the current price — i.e. if price has already broken the intended stop, no
+    position is opened at all.
+    """
+    return MarketOrderRequest(
         symbol=symbol,
         qty=qty,
-        side=OrderSide.SELL,
+        side=OrderSide.BUY,
         time_in_force=TimeInForce.GTC,
-        stop_price=round(stop_price, 2),
+        order_class=OrderClass.OTO,
+        stop_loss=StopLossRequest(stop_price=round(stop_price, 2)),
+    )
+
+
+def _stop_leg_id(order) -> str | None:
+    """Pull the attached stop-sell child order id from an OTO entry response."""
+    for leg in getattr(order, "legs", None) or []:
+        if leg.side == OrderSide.SELL:
+            return str(leg.id)
+    return None
+
+
+async def find_open_stop(symbol: str) -> str | None:
+    """Fallback: locate an open stop-sell order for `symbol` (if legs were absent)."""
+    try:
+        req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
+        orders = await asyncio.to_thread(trading.get_orders, req)
+    except Exception:
+        log.exception("find_open_stop failed | symbol=%s", symbol)
+        return None
+    for o in orders:
+        if o.side == OrderSide.SELL and "stop" in str(o.order_type).lower():
+            return str(o.id)
+    return None
+
+
+async def stop_is_active(order_id: str) -> bool:
+    """True unless the stop order is rejected/canceled/expired (i.e. gone)."""
+    try:
+        o = await asyncio.to_thread(trading.get_order_by_id, order_id)
+    except Exception:
+        log.exception("stop status check failed | id=%s", order_id)
+        return False
+    return o.status not in {OrderStatus.REJECTED, OrderStatus.CANCELED, OrderStatus.EXPIRED}
+
+
+async def cancel_order(order_id: str) -> None:
+    try:
+        await asyncio.to_thread(trading.cancel_order_by_id, order_id)
+        log.info("canceled working order | id=%s", order_id)
+    except Exception:
+        log.exception("cancel_order failed | id=%s", order_id)
+
+
+async def emergency_exit(symbol: str) -> None:
+    """Flatten any open long in `symbol` with a market sell. No-op if flat."""
+    try:
+        pos = await asyncio.to_thread(trading.get_open_position, symbol)
+    except Exception:
+        log.warning("emergency exit | no open position to flatten | symbol=%s", symbol)
+        return
+    qty = abs(int(float(pos.qty)))
+    if qty <= 0:
+        return
+    req = MarketOrderRequest(
+        symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.DAY,
     )
     try:
-        order = await asyncio.to_thread(trading.submit_order, req)
-        return order.id
+        await asyncio.to_thread(trading.submit_order, req)
+        log.warning("emergency exit submitted | symbol=%s qty=%d", symbol, qty)
     except Exception:
-        log.exception("submit_stop_sell failed | symbol=%s", symbol)
-        return None
+        log.exception("emergency exit FAILED | symbol=%s — MANUAL INTERVENTION", symbol)
 
 
 async def replace_stop_price(order_id: str, new_stop: float) -> bool:
@@ -220,26 +292,36 @@ async def execute_buy(payload: WebhookPayload) -> None:
         symbol, payload.basket, POSITION_QTY, payload.stop_loss, payload.atr,
     )
 
-    entry = MarketOrderRequest(
-        symbol=symbol,
-        qty=POSITION_QTY,
-        side=OrderSide.BUY,
-        time_in_force=TimeInForce.DAY,
-    )
-
+    # Market BUY with the stop attached (OTO). If price has already broken the
+    # intended stop, Alpaca rejects the order at submission and no position opens.
     try:
-        entry_order = await asyncio.to_thread(trading.submit_order, entry)
+        entry_order = await asyncio.to_thread(
+            trading.submit_order, _entry_oto_request(symbol, POSITION_QTY, payload.stop_loss)
+        )
     except Exception:
-        log.exception("entry submit failed | symbol=%s", symbol)
+        log.exception(
+            "entry rejected | symbol=%s stop=%.2f — likely price already at/below stop; no position opened",
+            symbol, payload.stop_loss,
+        )
         return
+
+    stop_id = _stop_leg_id(entry_order)
 
     filled, fill_price = await wait_for_fill(entry_order.id)
     if not filled or fill_price is None:
+        # The order is still working (GTC) — cancel it so it can't fill later
+        # unattended. Cancelling the parent cancels the attached stop too.
+        await cancel_order(entry_order.id)
         return
 
-    stop_id = await submit_stop_sell(symbol, POSITION_QTY, payload.stop_loss)
+    # Entry filled — make sure the attached stop is actually live. If Alpaca
+    # dropped the leg (e.g. price slipped below the stop between submit and fill),
+    # exit immediately rather than hold an unprotected position.
     if stop_id is None:
-        log.error("entry filled but stop placement failed | symbol=%s — MANUAL INTERVENTION", symbol)
+        stop_id = await find_open_stop(symbol)
+    if stop_id is None or not await stop_is_active(stop_id):
+        log.error("entry filled but stop not active | symbol=%s — exiting immediately", symbol)
+        await emergency_exit(symbol)
         return
 
     async with positions_lock:
@@ -384,6 +466,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Trading Bot Webhook", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def on_validation_error(request: Request, exc: RequestValidationError):
+    """Log the rejected payload so failed TradingView requests are diagnosable.
+
+    A 422 here means the alert body didn't match the schema — most often a
+    non-positive / NaN stop_loss or atr (e.g. Pine `str.tostring(na)`)."""
+    body = await request.body()
+    log.warning(
+        "rejected webhook | 422 validation error | errors=%s | body=%s",
+        exc.errors(), body.decode("utf-8", "replace"),
+    )
+    return JSONResponse(status_code=422, content={"detail": "invalid payload"})
 
 
 @app.post("/webhook")
