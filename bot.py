@@ -90,6 +90,11 @@ logging.basicConfig(
 )
 log = logging.getLogger("trading-bot")
 
+# APScheduler logs every 30s tick at INFO, which floods Railway's log retention
+# and buries the webhook/order events we actually need. Quiet it so real events
+# survive long enough to be diagnosable.
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
+
 
 # --------------------------------------------------------------------------- #
 # Clients
@@ -246,6 +251,43 @@ async def cancel_order(order_id: str) -> None:
         log.exception("cancel_order failed | id=%s", order_id)
 
 
+async def has_open_position(symbol: str) -> bool:
+    """True if the broker reports any open position in `symbol`.
+
+    `positions` (in-memory) is empty after a redeploy, so the broker is the only
+    reliable source of truth for whether we're already holding the stock.
+    """
+    try:
+        pos = await asyncio.to_thread(trading.get_open_position, symbol)
+    except Exception:
+        return False  # Alpaca raises (404) when flat
+    try:
+        return abs(int(float(pos.qty))) > 0
+    except Exception:
+        return True  # position exists but qty unparseable — treat as held (don't buy)
+
+
+async def cancel_stale_sells(symbol: str) -> int:
+    """Cancel any working SELL orders for `symbol`, returning how many.
+
+    A resting sell makes a fresh market BUY cross our own order (wash-trade
+    block) so it never fills — the May-26 failure. Only call this when flat, so
+    we never strip the protective stop off a position we still hold.
+    """
+    try:
+        req = GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
+        orders = await asyncio.to_thread(trading.get_orders, req)
+    except Exception:
+        log.exception("cancel_stale_sells list failed | symbol=%s", symbol)
+        return 0
+    n = 0
+    for o in orders:
+        if o.side == OrderSide.SELL:
+            await cancel_order(str(o.id))
+            n += 1
+    return n
+
+
 async def emergency_exit(symbol: str) -> None:
     """Flatten any open long in `symbol` with a market sell. No-op if flat."""
     try:
@@ -291,6 +333,17 @@ async def execute_buy(payload: WebhookPayload) -> None:
         "buy signal | symbol=%s basket=%s qty=%d initial_stop=%.2f atr=%.2f",
         symbol, payload.basket, POSITION_QTY, payload.stop_loss, payload.atr,
     )
+
+    # Broker-side guards against the May-26 wash-trade collision. If we already
+    # hold the stock (e.g. a position the current process isn't tracking after a
+    # redeploy), don't stack another entry. Otherwise clear any stale resting
+    # sell that would make the market BUY cross our own order and never fill.
+    if await has_open_position(symbol):
+        log.warning("already holding | symbol=%s — skipping buy signal", symbol)
+        return
+    cleared = await cancel_stale_sells(symbol)
+    if cleared:
+        log.info("cleared %d stale sell order(s) | symbol=%s before entry", cleared, symbol)
 
     # Market BUY with the stop attached (OTO). If price has already broken the
     # intended stop, Alpaca rejects the order at submission and no position opens.
@@ -487,6 +540,10 @@ async def handle_webhook(payload: WebhookPayload, background_tasks: BackgroundTa
     if not hmac.compare_digest(payload.secret, PASSPHRASE):
         log.warning("rejected webhook | bad passphrase | ticker=%s", payload.ticker)
         raise HTTPException(status_code=401, detail="Invalid credential handshake.")
+    log.info(
+        "webhook accepted | ticker=%s basket=%s stop_loss=%s atr=%s",
+        payload.ticker, payload.basket, payload.stop_loss, payload.atr,
+    )
     background_tasks.add_task(execute_buy, payload)
     return {"status": "received", "ticker": payload.ticker}
 
